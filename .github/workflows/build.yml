@@ -1,0 +1,448 @@
+name: Build Alamdawiya APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Python engine
+        run: |
+          mkdir -p app/src/main/python
+          cat > app/src/main/python/engine.py <<'EOF'
+          import asyncio, hashlib, io, json, os, re, threading, time
+          import qrcode, qrcode.image.svg
+          from urllib.parse import urlsplit, parse_qs, unquote
+          from telethon import TelegramClient, connection, errors, functions, types, utils
+
+          loop = asyncio.new_event_loop()
+          threading.Thread(target=loop.run_forever, daemon=True).start()
+          S = {"step": "api", "qr": "", "run": False, "pause": False, "sent": 0, "warn": 0, "log": []}
+          C = None
+          HOME = phone = code_hash = ""
+          task = qr_task = None
+
+          def log(m):
+              S["log"] = (S["log"] + [time.strftime("%H:%M:%S ") + m])[-200:]
+
+          def load(name):
+              try:
+                  with open(os.path.join(HOME, name), encoding="utf-8") as f:
+                      return json.load(f)
+              except (OSError, ValueError):
+                  return {}
+
+          def save(name, data):
+              path = os.path.join(HOME, name)
+              with open(path + ".tmp", "w", encoding="utf-8") as f:
+                  json.dump(data, f)
+              os.replace(path + ".tmp", path)
+
+          def normalize(raw):
+              p = "".join(str(int(c)) if c.isdecimal() else c for c in raw)
+              p = re.sub(r"[\s\-().,،/_\u200e\u200f]", "", p)
+              if p.startswith("00"):
+                  p = "+" + p[2:]
+              if not re.fullmatch(r"\+[1-9]\d{6,14}", p):
+                  raise ValueError("اكتب الرقم بالصيغة الدولية مثل ‎+964 770 123 4567")
+              return p
+
+          def proxy_args(v):
+              v = v.strip()
+              if not v:
+                  return {}
+              u = urlsplit(v)
+              if "proxy?" in v:
+                  q = {k: x[0] for k, x in parse_qs(u.query).items()}
+                  if q["secret"].lower().startswith("ee"):
+                      raise ValueError("بروكسي MTProto من نوع ee غير مدعوم")
+                  return {"connection": connection.ConnectionTcpMTProxyRandomizedIntermediate,
+                          "proxy": (q["server"], int(q["port"]), q["secret"])}
+              if u.scheme not in ("socks5", "socks4", "http") or not u.hostname or not u.port:
+                  raise ValueError("صيغة البروكسي: socks5://user:pass@host:port")
+              return {"proxy": (u.scheme, u.hostname, u.port, True,
+                                unquote(u.username or "") or None, unquote(u.password or "") or None)}
+
+          async def connect(api_id, api_hash, proxy):
+              global C
+              old = load("api.json")
+              api_id, api_hash = api_id or old.get("id"), api_hash or old.get("hash")
+              extra = proxy_args(proxy)
+              if C:
+                  await C.disconnect()
+              S["step"] = "api"
+              C = TelegramClient(os.path.join(HOME, "user"), int(api_id), api_hash.strip(),
+                                 flood_sleep_threshold=0, connection_retries=2, timeout=15, **extra)
+              save("api.json", {"id": api_id, "hash": api_hash, "proxy": proxy})
+              await C.connect()
+              S["step"] = "ready" if await C.is_user_authorized() else "login"
+
+          def writable(e):
+              group = isinstance(e, types.Chat) or getattr(e, "megagroup", False)
+              if not group or getattr(e, "left", False) or getattr(e, "deactivated", False):
+                  return False
+              if getattr(e, "creator", False) or getattr(e, "admin_rights", None):
+                  return True
+              blocked = any(getattr(r, "send_messages", False) for r in
+                            (getattr(e, "banned_rights", None), getattr(e, "default_banned_rights", None)))
+              return not getattr(e, "username", None) and not blocked
+
+          async def resolve(v):
+              v = v.strip()
+              m = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([\w-]+)", v)
+              if m:
+                  r = await C(functions.messages.CheckChatInviteRequest(m[1]))
+                  if not isinstance(r, types.ChatInviteAlready):
+                      raise ValueError("انضم للمجموعة أولاً ثم ضع الرابط")
+                  return r.chat
+              m = re.search(r"t\.me/c/(\d+)", v)
+              if m:
+                  v = "-100" + m[1]
+              else:
+                  v = re.sub(r"^(https?://)?(www\.)?(t\.me|telegram\.me)/(s/)?|^@", "", v)
+                  v = v.split("/")[0].split("?")[0]
+              if re.fullmatch(r"-?\d+", v):
+                  await C.get_dialogs()
+                  return await C.get_entity(int(v))
+              return await C.get_entity(v)
+
+          async def wait_qr(qr):
+              try:
+                  while S["step"] == "login":
+                      img = io.BytesIO()
+                      qrcode.make(qr.url, image_factory=qrcode.image.svg.SvgPathImage).save(img)
+                      S["qr"] = img.getvalue().decode()
+                      try:
+                          await qr.wait()
+                          S["step"] = "ready"
+                      except asyncio.TimeoutError:
+                          await qr.recreate()
+              except errors.SessionPasswordNeededError:
+                  S["step"] = "password"
+              except Exception as e:
+                  log("فشل QR: " + str(e))
+              S["qr"] = ""
+
+          async def groups():
+              src, dst = [], []
+              async for d in C.iter_dialogs():
+                  if not (d.is_group or d.is_channel):
+                      continue
+                  if writable(d.entity):
+                      dst.append(item)
+              return {"src": src, "dst": dst}
+
+          async def nap(seconds, deadline):
+              end = time.time() + seconds
+              while S["run"] and time.time() < min(end, deadline):
+                  await asyncio.sleep(1)
+
+          async def copy(o):
+              try:
+                  source, target = await resolve(o["src"]), await resolve(o["dst"])
+                  src, dst = utils.get_peer_id(source), utils.get_peer_id(target)
+                  if not writable(target):
+                      return log("الوجهة يجب أن تكون مجموعة خاصة تكتب بها أو أنت مشرف فيها")
+                  if src == dst:
+                      return log("المصدر والوجهة متطابقان")
+                  size = max(1, min(100, int(o["batch"])))
+                  gap, rest = max(1, float(o["gap"])), max(0, float(o["rest"]))
+                  limit = max(1, int(o["warns"]))
+                  mins, total = float(o["minutes"] or 0), int(o["total"] or 0)
+                  deadline = time.time() + mins * 60 if mins > 0 else float("inf")
+                  first, kind = int(o["start"] or 0), o["kind"]
+                  if getattr(source, "noforwards", False):
+                      return log("المصدر يمنع نسخ محتواه")
+                  key, slow = f"{src}|{dst}", 1.0
+                  progress, seen = load("progress.json"), load("seen.json")
+                  done = set(seen.get(str(dst), []))
+                  log("بدأ النسخ")
+                  while S["run"] and time.time() < deadline:
+                      try:
+                          batch = await C.get_messages(source, limit=size, min_id=max(progress.get(key, 0), first - 1), reverse=True)
+                      except errors.FloodWaitError as e:
+                          S["warn"] += 1
+                          if S["warn"] >= limit:
+                              break
+                          slow *= 1.5
+                          log(f"انتظار {e.seconds} ثانية")
+                          await nap(e.seconds + 1, deadline)
+                          continue
+                      if not batch:
+                          log("اكتمل، لا توجد رسائل جديدة")
+                          break
+                      for m in batch:
+                          while S["run"] and S["pause"] and time.time() < deadline:
+                              await asyncio.sleep(1)
+                          if total and S["sent"] >= total:
+                              S["run"] = False
+                          if not S["run"] or time.time() >= deadline:
+                              break
+                          media = getattr(m.media, "photo", None) or getattr(m.media, "document", None)
+                          mark = hashlib.sha256(f"{m.raw_text}|{getattr(media, 'id', m.media and m.id)}".encode()).hexdigest()
+                          if not (m.action or m.noforwards or m.poll or mark in done
+                                  or kind == "text" and m.media or kind == "media" and not m.media):
+                              try:
+                                  await C.send_message(target, m)
+                              except errors.FloodWaitError as e:
+                                  S["warn"] += 1
+                                  slow *= 1.5
+                                  if S["warn"] >= limit:
+                                      return log("توقف: بلغ عدد التنبيهات الحد")
+                                  log(f"FloodWait: انتظار {e.seconds} ثانية وإبطاء")
+                                  await nap(e.seconds + 1, deadline)
+                                  break
+                              except errors.SlowModeWaitError as e:
+                                  await nap(e.seconds + 1, deadline)
+                                  break
+                              done.add(mark)
+                              seen[str(dst)] = list(done)
+                              save("seen.json", seen)
+                              S["sent"] += 1
+                              log(f"نُسخت الرسالة {m.id}")
+                              await nap(gap * slow, deadline)
+                          progress[key] = m.id
+                          save("progress.json", progress)
+                      await nap(rest * slow, deadline)
+              except errors.PeerFloodError:
+                  log("⚠️ تيليجرام قيّد الحساب (PeerFlood). توقف النسخ، راجع @SpamBot")
+              except Exception as e:
+                  log(f"توقف بسبب خطأ: {type(e).__name__} {e}")
+              finally:
+                  S["run"] = False
+                  log("انتهت الجلسة")
+
+          async def handle(cmd, o):
+              global phone, code_hash, task, qr_task
+              if cmd == "api" and not S["run"]:
+                  await connect(o["id"], o["hash"], o.get("proxy", ""))
+              elif cmd == "phone":
+                  phone = normalize(o["v"])
+                  code_hash = (await C.send_code_request(phone)).phone_code_hash
+                  S["step"] = "code"
+              elif cmd in ("code", "password"):
+                  try:
+                      if cmd == "code":
+                          await C.sign_in(phone, "".join(str(int(c)) for c in o["v"] if c.isdecimal()), phone_code_hash=code_hash)
+                      else:
+                          await C.sign_in(password=o["v"])
+                      S["step"] = "ready"
+                  except errors.SessionPasswordNeededError:
+                      S["step"] = "password"
+              elif cmd == "qr":
+                  if qr_task:
+                      qr_task.cancel()
+                  S["step"] = "login"
+                  qr_task = loop.create_task(wait_qr(await C.qr_login()))
+              elif cmd == "groups":
+                  return await groups()
+              elif cmd == "start" and not S["run"] and S["step"] == "ready":
+                  S.update(run=True, pause=False, sent=0, warn=0)
+                  task = loop.create_task(copy(o))
+              elif cmd == "pause":
+                  S["pause"] = not S["pause"]
+              elif cmd == "stop":
+                  S["run"] = False
+              elif cmd == "reset" and not S["run"]:
+                  save("progress.json", {})
+                  save("seen.json", {})
+              elif cmd == "logout" and not S["run"]:
+                  await C.log_out()
+                  C.session.delete()
+                  S["step"] = "api"
+              return S
+
+          def init(home):
+              global HOME
+              HOME = home
+              a = load("api.json")
+              if a:
+                  asyncio.run_coroutine_threadsafe(handle("api", a), loop)
+
+          def call(cmd, arg):
+              try:
+                  f = asyncio.run_coroutine_threadsafe(handle(cmd, json.loads(arg or "{}")), loop)
+                  return json.dumps(f.result(90), ensure_ascii=False)
+              except Exception as e:
+                  return json.dumps({"error": str(e) or type(e).__name__}, ensure_ascii=False)
+          EOF
+2       - name: Android project
+        run: |
+          mkdir -p app/src/main/java/app/aymond
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'com.chaquo.python' version '16.0.0' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'com.chaquo.python'
+          }
+          android {
+              namespace 'app.aymond'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.aymond'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+          }
+          chaquopy {
+              defaultConfig {
+                  version '3.11'
+                  pip {
+                      install 'telethon==1.36.0'
+                      install 'qrcode==7.4.2'
+                      install 'python-socks[asyncio]==2.5.3'
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:name="com.chaquo.python.android.PyApplication"
+                  android:label="ايموند الجامح" android:allowBackup="false" android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/aymond/MainActivity.java <<'EOF'
+          package app.aymond;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import com.chaquo.python.PyObject;
+          import com.chaquo.python.Python;
+
+          public class MainActivity extends Activity {
+              private PyObject engine;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  engine = Python.getInstance().getModule("engine");
+                  engine.callAttr("init", getFilesDir().getAbsolutePath());
+                  WebView w = new WebView(this);
+                  w.getSettings().setJavaScriptEnabled(true);
+                  w.getSettings().setDomStorageEnabled(true);
+                  w.setWebViewClient(new WebViewClient());
+                  w.addJavascriptInterface(this, "Android");
+                  w.loadUrl("file:///android_asset/index.html");
+                  setContentView(w);
+              }
+
+              @JavascriptInterface
+              public String call(String cmd, String arg) {
+                  return engine.callAttr("call", cmd, arg).toString();
+              }
+          }
+          EOF
+3       - name: Arabic UI
+        run: |
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          body{margin:0;padding:16px 16px 80px;background:#0f1a17;color:#eef3ea;font:16px sans-serif}
+          h2{color:#e0a52e}section{display:none}section.on{display:block}
+          input,select,button{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:10px;border:1px solid #2f4a40;background:#172823;color:inherit;font:inherit}
+          button{background:#e0a52e;color:#1b1403;border:0;font-weight:bold}
+          nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#172823}
+          nav button{background:none;color:#eef3ea;border-radius:0;margin:0}nav .on{color:#e0a52e}
+          #qr{background:#fff;border-radius:12px;text-align:center}#qr svg{width:100%;height:auto}
+          #log{white-space:pre-wrap;line-height:1.8}
+          </style>
+          <section class="on"><h2>الحساب</h2><p id="st"></p>
+          <input id="aid" placeholder="API ID من my.telegram.org" inputmode="numeric">
+          <input id="ahash" placeholder="API Hash">
+          <input id="proxy" dir="ltr" placeholder="بروكسي: socks5://host:port أو رابط t.me/proxy">
+          <button onclick="go('api',{id:aid.value,hash:ahash.value,proxy:proxy.value})">اتصال</button>
+          <input id="ph" type="tel" dir="ltr" placeholder="+964 770-123-4567">
+          <button onclick="go('phone',{v:ph.value})">إرسال رمز الدخول</button>
+          <input id="cd" placeholder="رمز الدخول" inputmode="numeric">
+          <button onclick="go('code',{v:cd.value})">تأكيد الرمز</button>
+          <input id="pw" type="password" placeholder="كلمة مرور التحقق بخطوتين">
+          <button onclick="go('password',{v:pw.value})">تأكيد كلمة المرور</button>
+          <button onclick="go('qr')">تسجيل الدخول بـ QR</button><div id="qr"></div>
+          <button onclick="go('logout')">تسجيل الخروج</button></section>
+          <section><h2>المجموعات</h2><button onclick="groups()">تحديث القائمة</button>
+          <label>المستودع<input id="src" dir="ltr" placeholder="رابط أو @يوزر أو ID"></label>
+          <select id="srcl" onchange="src.value=this.value;keep()"></select>
+          <label>مجموعتي<input id="dst" dir="ltr" placeholder="رابط أو @يوزر أو ID"></label>
+          <select id="dstl" onchange="dst.value=this.value;keep()"></select></section>
+          <section><h2>النسخ</h2><p id="count"></p>
+          <button onclick="begin()">بدء أو استئناف من آخر موضع</button>
+          <button onclick="go('pause')">إيقاف مؤقت / متابعة</button>
+          <button onclick="go('stop')">إيقاف</button></section>
+          <section><h2>السجل</h2><div id="log"></div></section>
+          <section><h2>الإعدادات</h2>
+          <label>حجم الدفعة (1–100)<input id="batch" type="number" value="20"></label>
+          <label>ثوانٍ بين الرسائل<input id="gap" type="number" value="4"></label>
+          <label>ثوانٍ بين الدفعات<input id="rest" type="number" value="60"></label>
+          <label>إيقاف بعد تنبيهات<input id="warns" type="number" value="3"></label>
+          <label>إيقاف بعد دقائق (0 = بلا حد)<input id="minutes" type="number" value="60"></label>
+          <label>أقصى عدد رسائل (0 = بلا حد)<input id="total" type="number" value="0"></label>
+          <label>ابدأ من رسالة رقم (0 = من آخر موضع)<input id="start" type="number" value="0"></label>
+          <label>نوع المحتوى<select id="kind"><option value="all">الكل</option><option value="text">نص فقط</option><option value="media">وسائط فقط</option></select></label>
+          <button onclick="confirmReset.hidden=false">مسح التقدم</button>
+          <button id="confirmReset" hidden onclick="go('reset');this.hidden=true">تأكيد المسح</button></section>
+          <nav></nav>
+          <script>
+          const pages=document.querySelectorAll('section'),nav=document.querySelector('nav');
+          pages.forEach((p,i)=>{const b=document.createElement('button');b.textContent=p.querySelector('h2').textContent;
+          b.onclick=()=>{pages.forEach((q,j)=>{q.classList.toggle('on',i==j);nav.children[j].classList.toggle('on',i==j)})};nav.append(b)});
+          const names={api:'أدخل بيانات API',login:'سجّل الدخول برقمك أو QR',code:'أدخل الرمز',password:'أدخل كلمة المرور',ready:'متصل'};
+          function show(s){if(s.error){alertLine(s.error);return}if(!s.step)return;
+          st.textContent=names[s.step];if(qr.innerHTML!==s.qr)qr.innerHTML=s.qr;
+          count.textContent=(s.run?(s.pause?'متوقف مؤقتاً':'يعمل'):'متوقف')+' | منسوخ: '+s.sent+' | تنبيهات: '+s.warn;
+          log.textContent=s.log.slice().reverse().join('\n')}
+          function alertLine(t){st.textContent=t;count.textContent=t}
+          function go(c,a){show(JSON.parse(Android.call(c,JSON.stringify(a||{}))))}
+          function groups(){const r=JSON.parse(Android.call('groups',''));if(!r.src)return show(r);
+          for(const [el,l] of [[srcl,r.src],[dstl,r.dst]])el.replaceChildren(new Option('اختر من القائمة',''),...l.map(g=>new Option(g[1],g[0])))}
+          const KEYS=['src','dst','batch','gap','rest','warns','minutes','total','start','kind','proxy'];
+          function keep(){for(const k of KEYS)localStorage.setItem(k,document.getElementById(k).value)}
+          for(const k of KEYS){const v=localStorage.getItem(k);if(v!==null)document.getElementById(k).value=v}
+          document.addEventListener('change',keep);
+          function begin(){const o={};for(const k of KEYS)o[k]=document.getElementById(k).value;
+          if(!o.src||!o.dst)return alertLine('اختر المجموعات أولاً');go('start',o)}
+          let last='';setInterval(()=>{const r=Android.call('state','');if(r!==last){last=r;show(JSON.parse(r))}},1500);
+          </script></html>
+          EOF
+      - name: Build APK
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aymond-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
